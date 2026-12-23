@@ -28,6 +28,12 @@ python scanner.py path/to/folder --pause
 
 Drag any file or folder onto `check.bat`. It locates `scanner.py` (either in `src\code_triage\` or next to `check.bat`) and runs with `--pause` so the console stays open.
 
+## Coverage levels
+
+- **Python (`.py`, `.pyw`, `.pyi`):** deepest support via built-in `ast` (with regex fallback on `SyntaxError`), plus `.pth`, `sitecustomize.py`/`usercustomize.py`, `conftest.py`, `setup.py`, `requirements*.txt`, and escape/byte-array checks.
+- **JS/TS & Shell/PowerShell/Batch:** lightweight line regexes only (no AST), plus `package.json` install lifecycle hooks.
+- **All other languages (Go, Rust, C/C++, C#, PHP, Lua, etc.):** universal text triage only (Unicode tricks, long lines, entropy, webhooks/paste hosts/IPv4, sensitive paths, and binary/large/encoding blind spots).
+
 ## What it checks
 
 | Category | Rules | Examples |
