@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "code-triage"
+version = "0.1.0"
+description = "Zero-dependency static triage scanner that highlights review targets in untrusted code."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13"
+authors = [{ name = "vrosk" }]
+dependencies = []
+
+[project.scripts]
+code-triage = "code_triage.scanner:main"
+
+[project.urls]
+Homepage = "https://github.com/vrosk-z/code-triage"
+Repository = "https://github.com/vrosk-z/code-triage"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+    "ty>=0.0.1a7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/code_triage"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S", "ASYNC", "BLE"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S603"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
