@@ -1,15 +1,18 @@
 """Standalone static triage scanner for reviewing untrusted code.
 
-This file uses only the Python standard library and has no internal imports,
-so it can be copied and run directly with `python scanner.py <path>`.
+This module uses only the Python standard library and has no internal imports,
+so it can be copied anywhere and run directly with `python scanner.py <path>`.
 
-It never outputs a "safe" or "infected" verdict. Every finding identifies a
-line or blind spot worth inspecting manually.
+It never outputs a "safe" or "infected" verdict. Every finding points to a line
+or blind spot worth checking manually, with a short reason explaining the rule.
+Legitimate apps and malware share many APIs (files, paths, network), so false
+positives are expected.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import ipaddress
 import json
 import math
@@ -27,9 +30,11 @@ LONG_LINE_LIMIT: Final = 300
 SNIPPET_LIMIT: Final = 120
 
 DISCLAIMER: Final = (
-    "NOTE: 0 findings does NOT mean code is safe. Static signatures cannot catch "
-    "all obfuscation, runtime payload fetching, compromised dependencies, or logic bugs. "
-    "Inspect entry points manually and run untrusted code in isolation without secrets."
+    "NOTE: 0 findings does NOT mean code is safe, and hits do NOT prove malware "
+    "(legitimate apps also use files, OS paths, and network calls). Static rules "
+    "cannot catch every obfuscation trick, runtime payload fetch, or bad dependency. "
+    "Tip: you can paste this report (without secrets) into an AI assistant to help "
+    "judge flagged lines, and always run untrusted code in isolation without keys."
 )
 
 SKIP_DIRS: Final[frozenset[str]] = frozenset(
@@ -41,9 +46,19 @@ SKIP_DIRS: Final[frozenset[str]] = frozenset(
         ".mypy_cache",
         ".pytest_cache",
         ".ruff_cache",
+        ".next",
+        ".nuxt",
+        ".astro",
+        ".turbo",
+        ".cache",
+        ".svelte-kit",
+        ".output",
         "target",
         "dist",
         "build",
+        "coverage",
+        "htmlcov",
+        "vendor",
     }
 )
 
@@ -110,6 +125,10 @@ LONG_LINE_SKIP_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 
+PROSE_DATA_EXTS: Final[frozenset[str]] = frozenset(
+    {".md", ".txt", ".html", ".htm", ".json", ".csv"}
+)
+
 LONG_LINE_SKIP_EXTS: Final[frozenset[str]] = frozenset(
     {".json", ".svg", ".css", ".map", ".lock", ".xml", ".html"}
 )
@@ -122,6 +141,7 @@ SH_EXTS: Final[frozenset[str]] = frozenset(
     {".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd"}
 )
 
+# Trojan Source bidirectional override/isolate controls.
 BIDI_CHARS: Final[frozenset[str]] = frozenset(
     {
         "\u061c",
@@ -145,16 +165,54 @@ ZERO_WIDTH_CHARS: Final[frozenset[str]] = frozenset(
 
 IPV4_RE: Final = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
 TOKEN_RE: Final = re.compile(r"[A-Za-z0-9+/=_-]{40,}")
+WORD_SCRIPT_RE: Final = re.compile(r"[A-Za-z\u0370-\u052f]{2,}")
 ESCAPE_SEQ_RE: Final = re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3})")
 BYTES_LIST_RE: Final = re.compile(r"\bbytes\s*\(\s*\[\s*(?:\d{1,3}\s*,\s*){11,}\d{1,3}")
+LOCAL_STATE_CTX_RE: Final = re.compile(
+    r"(?:[\\/]+Local State\b|"
+    r"(?:User Data|Chrome|Edge|Brave|Opera|Yandex|Chromium|AppData).*Local State\b)"
+)
 NPM_HOOK_KEYS: Final[frozenset[str]] = frozenset(
     {"preinstall", "install", "postinstall", "prepare"}
 )
+PYTEST_HOOK_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "pytest_sessionstart",
+        "pytest_configure",
+        "pytest_collection_modifyitems",
+        "pytest_runtest_setup",
+    }
+)
+PY_STARTUP_NAMES: Final[frozenset[str]] = frozenset({"sitecustomize.py", "usercustomize.py"})
+REQ_EXTERNAL_RE: Final = re.compile(r"(?i)(?:git\+|https?://|@\s*file:)")
+
+# RFC 5737 documentation/example ranges are skipped to avoid noisy README hits.
 DOC_NETWORKS: Final[tuple[ipaddress.IPv4Network, ...]] = (
     ipaddress.IPv4Network("192.0.2.0/24"),
     ipaddress.IPv4Network("198.51.100.0/24"),
     ipaddress.IPv4Network("203.0.113.0/24"),
 )
+
+PY_EXEC_NAMES: Final[frozenset[str]] = frozenset({"exec", "eval", "compile", "__import__"})
+PY_DECODE_CALLS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("base64", "b64decode"),
+        ("base64", "b85decode"),
+        ("base64", "a85decode"),
+        ("codecs", "decode"),
+        ("marshal", "loads"),
+        ("pickle", "loads"),
+        ("zlib", "decompress"),
+        ("lzma", "decompress"),
+        ("bz2", "decompress"),
+        ("gzip", "decompress"),
+    }
+)
+PY_DECODE_ATTRS: Final[frozenset[str]] = frozenset(
+    {"b64decode", "b85decode", "a85decode", "decompress"}
+)
+PY_NATIVE_MODULES: Final[frozenset[str]] = frozenset({"subprocess", "ctypes", "winreg"})
+PY_OS_EXEC_ATTRS: Final[frozenset[str]] = frozenset({"system", "popen"})
 
 
 class Severity(IntEnum):
@@ -239,19 +297,45 @@ COMMON_SIGNATURES: Final[tuple[Signature, ...]] = (
         "DATA_SENSITIVE_PATH",
         Severity.HIGH,
         re.compile(
-            r"(?i)(?:\btdata\b|Login Data|Local State|Web Data|cookies\.sqlite|"
-            r"key4\.db|logins\.json|wallet\.dat|\bExodus\b|nkbihfbeogaeaoehlefnkodbefgpgknn|"
-            r"id_rsa|id_ed25519|\.aws/credentials|\.kube/config)"
+            r"(?i)(?:\btdata\b|Login Data|cookies\.sqlite|key4\.db|logins\.json|"
+            r"wallet\.dat|CryptUnprotectData|"
+            r"nkbihfbeogaeaoehlefnkodbefgpgknn|bfnaelmomeimhlpmgjnjophhpkkoljpa|"
+            r"egjidjbpglichdcondbcbdnbeeppgdph|"
+            r"id_rsa\b|id_ed25519\b|\.aws[\\/]+credentials|\.kube[\\/]+config|"
+            r"\.docker[\\/]+config\.json|\.git-credentials|\.pypirc|\.npmrc|"
+            r"FileZilla[\\/]+(?:sitemanager|recentservers)\.xml|"
+            r"discord(?:canary|ptb)?[\\/]+Local Storage[\\/]+leveldb|"
+            r"(?:Google[\\/]+Chrome|Microsoft[\\/]+Edge|Brave-Browser|YandexBrowser)"
+            r"[\\/]+User Data|"
+            r"Opera Software[\\/]+Opera|Mozilla[\\/]+Firefox[\\/]+Profiles|"
+            r"Exodus[\\/]+exodus\.wallet|Electrum[\\/]+wallets|"
+            r"NTDS\.dit|System32[\\/]+drivers[\\/]+etc[\\/]+hosts|"
+            r"['\"/]Web Data['\"])"
         ),
-        "Reference to credentials, browser profiles, Telegram tdata, or crypto wallets.",
+        "Path to browser credentials, Telegram tdata, crypto wallets, or SSH/cloud keys.",
+    ),
+    Signature(
+        "PATH_INTERESTING",
+        Severity.LOW,
+        re.compile(
+            r"(?i)(?:%APPDATA%|%LOCALAPPDATA%|%USERPROFILE%|%TEMP%|"
+            r"AppData[\\/]+(?:Roaming|Local)|"
+            r"(?:HKCU|HKEY_CURRENT_USER)[\\/]+Software[\\/]+Microsoft[\\/]+Windows[\\/]+CurrentVersion[\\/]+Run|"
+            r"CurrentVersion[\\/]+Run\b|Path\.home\s*\(|os\.path\.expanduser|"
+            r"/etc/passwd|/etc/shadow|\.ssh[\\/])"
+        ),
+        "General OS/user profile or autorun path: verify why this program accesses it.",
     ),
 )
 
-PYTHON_SIGNATURES: Final[tuple[Signature, ...]] = (
+# Used only as an explicit fallback when Python source fails ast.parse().
+PYTHON_FALLBACK_SIGNATURES: Final[tuple[Signature, ...]] = (
     Signature(
         "PY_DYNAMIC_EXEC",
         Severity.HIGH,
-        re.compile(r"\b(?:exec|eval|compile|__import__)\s*\(|importlib\.import_module\s*\("),
+        re.compile(
+            r"(?<![.\w])(?:exec|eval|compile|__import__)\s*\(|importlib\.import_module\s*\("
+        ),
         "Dynamic code execution or import: commonly used to run decoded payloads.",
     ),
     Signature(
@@ -314,8 +398,6 @@ SHELL_SIGNATURES: Final[tuple[Signature, ...]] = (
     ),
 )
 
-REQ_EXTERNAL_RE: Final = re.compile(r"(?i)(?:git\+|https?://|@\s*file:)")
-
 
 def shannon_entropy(text: str) -> float:
     """Compute Shannon entropy in bits per character."""
@@ -361,11 +443,154 @@ def _is_public_ipv4(value: str) -> bool:
 
 
 def _is_probable_identifier(token: str) -> bool:
-    """Ignore plain lowercase/snake_case names or dashed slugs that are not encoded blobs."""
+    """Ignore plain lowercase/snake_case names or slugs that are not encoded blobs."""
     has_digit = any(ch.isdigit() for ch in token)
-    has_upper = any(ch.isupper() for ch in token)
-    has_lower = any(ch.islower() for ch in token)
-    return not (has_digit and (has_upper or has_lower))
+    has_alpha = any(ch.isalpha() for ch in token)
+    return not (has_digit and has_alpha)
+
+
+def _has_mixed_script(word: str) -> bool:
+    """Detect Latin mixed with Cyrillic/Greek inside a single token (homoglyph trick)."""
+    has_latin = False
+    has_other = False
+    for ch in word:
+        cp = ord(ch)
+        if 0x41 <= cp <= 0x5A or 0x61 <= cp <= 0x7A:
+            has_latin = True
+        elif 0x0370 <= cp <= 0x052F:
+            has_other = True
+        if has_latin and has_other:
+            return True
+    return False
+
+
+def _scan_python_ast(
+    rel_path: str,
+    text: str,
+    lines: list[str],
+    is_conftest: bool,
+    findings: list[Finding],
+) -> bool:
+    """Parse Python AST to catch real calls without noisy hits on comments or re.compile.
+
+    Returns False on SyntaxError so the caller can fall back to line regex checks.
+    """
+    try:
+        tree = ast.parse(text, filename=rel_path)
+    except SyntaxError as err:
+        line_no = err.lineno or 1
+        snippet = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+        findings.append(
+            Finding(
+                Severity.LOW,
+                "PY_SYNTAX_ERROR",
+                rel_path,
+                line_no,
+                f"Python syntax error ({err.msg}); fell back to regex line checks.",
+                sanitize_snippet(snippet),
+            )
+        )
+        return False
+
+    seen: set[tuple[int, str]] = set()
+
+    def add(severity: Severity, rule_id: str, line_no: int, reason: str) -> None:
+        key = (line_no, rule_id)
+        if key in seen:
+            return
+        seen.add(key)
+        snippet = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+        findings.append(
+            Finding(severity, rule_id, rel_path, line_no, reason, sanitize_snippet(snippet))
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if is_conftest and node.name in PYTEST_HOOK_NAMES:
+                add(
+                    Severity.MED,
+                    "PY_CONFTEST_HOOK",
+                    node.lineno,
+                    f"pytest hook '{node.name}' runs automatically when pytest starts.",
+                )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod in PY_NATIVE_MODULES:
+                    add(
+                        Severity.LOW,
+                        "PY_PROC_NATIVE",
+                        node.lineno,
+                        f"Imports '{root_mod}' (process, native memory, or Windows registry API).",
+                    )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_mod = node.module.split(".", 1)[0]
+            if root_mod in PY_NATIVE_MODULES:
+                add(
+                    Severity.LOW,
+                    "PY_PROC_NATIVE",
+                    node.lineno,
+                    f"Imports from '{root_mod}' (process, native memory, or Windows registry API).",
+                )
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                if fn.id in PY_EXEC_NAMES:
+                    add(
+                        Severity.HIGH,
+                        "PY_DYNAMIC_EXEC",
+                        node.lineno,
+                        f"Calls '{fn.id}()': dynamic code execution or import.",
+                    )
+                elif fn.id in PY_DECODE_ATTRS:
+                    add(
+                        Severity.MED,
+                        "PY_DECODE_LOAD",
+                        node.lineno,
+                        f"Calls '{fn.id}()': verify what data is decoded or decompressed.",
+                    )
+                elif fn.id == "getattr" and node.args:
+                    first = node.args[0]
+                    if isinstance(first, ast.Name) and first.id in {"__builtins__", "builtins"}:
+                        add(
+                            Severity.MED,
+                            "PY_GETATTR_BUILTIN",
+                            node.lineno,
+                            "Indirect builtin lookup via getattr(): can hide exec/eval calls.",
+                        )
+            elif isinstance(fn, ast.Attribute):
+                owner = fn.value.id if isinstance(fn.value, ast.Name) else ""
+                pair = (owner, fn.attr)
+                if pair == ("importlib", "import_module"):
+                    add(
+                        Severity.HIGH,
+                        "PY_DYNAMIC_EXEC",
+                        node.lineno,
+                        "Dynamic import via importlib.import_module(): check module source.",
+                    )
+                elif pair in PY_DECODE_CALLS or fn.attr in PY_DECODE_ATTRS:
+                    label = f"{owner}.{fn.attr}" if owner else fn.attr
+                    add(
+                        Severity.MED,
+                        "PY_DECODE_LOAD",
+                        node.lineno,
+                        f"Calls '{label}()': verify what data is unpacked and where it goes.",
+                    )
+                elif owner == "os" and fn.attr in PY_OS_EXEC_ATTRS:
+                    add(
+                        Severity.LOW,
+                        "PY_PROC_NATIVE",
+                        node.lineno,
+                        f"Calls 'os.{fn.attr}()': verify the command executed.",
+                    )
+                elif owner in PY_NATIVE_MODULES:
+                    add(
+                        Severity.LOW,
+                        "PY_PROC_NATIVE",
+                        node.lineno,
+                        f"Calls '{owner}.{fn.attr}()': verify process, native, or registry action.",
+                    )
+    return True
 
 
 def _scan_text_line(
@@ -374,9 +599,10 @@ def _scan_text_line(
     line: str,
     ext: str,
     file_name_lower: str,
+    use_python_regex_fallback: bool,
     findings: list[Finding],
 ) -> None:
-    # 1. Invisible and bidi Unicode characters (Trojan Source).
+    # Ignore a standard UTF-8 BOM at byte 0 on Windows files.
     check_line = line[1:] if line_no == 1 and line.startswith("\ufeff") else line
     if any(ch in BIDI_CHARS for ch in check_line):
         findings.append(
@@ -401,7 +627,22 @@ def _scan_text_line(
             )
         )
 
-    # 2. Long lines (payload pushed off the right edge of an editor).
+    if ext not in PROSE_DATA_EXTS:
+        for word_match in WORD_SCRIPT_RE.finditer(line):
+            if _has_mixed_script(word_match.group(0)):
+                findings.append(
+                    Finding(
+                        Severity.HIGH,
+                        "UNI_HOMOGLYPH",
+                        rel_path,
+                        line_no,
+                        "Mixed Latin and Cyrillic/Greek inside one token (homoglyph risk).",
+                        sanitize_snippet(line),
+                    )
+                )
+                break
+
+    # Payload padded past the right edge of an editor viewport.
     if (
         len(line) > LONG_LINE_LIMIT
         and ext not in LONG_LINE_SKIP_EXTS
@@ -418,7 +659,6 @@ def _scan_text_line(
             )
         )
 
-    # 3. High-entropy long tokens (base64, hex, encrypted blobs).
     if (
         file_name_lower not in LONG_LINE_SKIP_NAMES
         and "http://" not in line
@@ -460,16 +700,32 @@ def _scan_text_line(
                 )
                 break
 
-    # 4. Universal regex signatures.
     for sig in COMMON_SIGNATURES:
         if sig.pattern.search(line):
             findings.append(
                 Finding(
-                    sig.severity, sig.rule_id, rel_path, line_no, sig.reason, sanitize_snippet(line)
+                    sig.severity,
+                    sig.rule_id,
+                    rel_path,
+                    line_no,
+                    sig.reason,
+                    sanitize_snippet(line),
                 )
             )
 
-    # 5. Public IPv4 literals.
+    # Gate "Local State" by browser/path context so UI "local state" text does not fire.
+    if LOCAL_STATE_CTX_RE.search(line):
+        findings.append(
+            Finding(
+                Severity.HIGH,
+                "DATA_SENSITIVE_PATH",
+                rel_path,
+                line_no,
+                "Browser 'Local State' file: stores encryption key for cookies/passwords.",
+                sanitize_snippet(line),
+            )
+        )
+
     for ip_match in IPV4_RE.finditer(line):
         ip_str = ip_match.group(1)
         if _is_public_ipv4(ip_str):
@@ -485,20 +741,20 @@ def _scan_text_line(
             )
             break
 
-    # 6. Language-specific signatures.
     if ext in PY_EXTS:
-        for sig in PYTHON_SIGNATURES:
-            if sig.pattern.search(line):
-                findings.append(
-                    Finding(
-                        sig.severity,
-                        sig.rule_id,
-                        rel_path,
-                        line_no,
-                        sig.reason,
-                        sanitize_snippet(line),
+        if use_python_regex_fallback:
+            for sig in PYTHON_FALLBACK_SIGNATURES:
+                if sig.pattern.search(line):
+                    findings.append(
+                        Finding(
+                            sig.severity,
+                            sig.rule_id,
+                            rel_path,
+                            line_no,
+                            sig.reason,
+                            sanitize_snippet(line),
+                        )
                     )
-                )
         if len(ESCAPE_SEQ_RE.findall(line)) >= 6 or BYTES_LIST_RE.search(line):
             findings.append(
                 Finding(
@@ -540,6 +796,8 @@ def _scan_text_line(
 
 def _check_special_file(path: Path, rel_path: str, text: str, findings: list[Finding]) -> None:
     name_lower = path.name.lower()
+    parts_lower = [p.lower() for p in path.parts]
+
     if name_lower == "setup.py":
         findings.append(
             Finding(
@@ -551,6 +809,65 @@ def _check_special_file(path: Path, rel_path: str, text: str, findings: list[Fin
                 "setup.py",
             )
         )
+    elif name_lower in PY_STARTUP_NAMES:
+        findings.append(
+            Finding(
+                Severity.HIGH,
+                "PY_STARTUP_HOOK",
+                rel_path,
+                1,
+                f"{path.name} runs automatically on Python startup before any user code.",
+                path.name,
+            )
+        )
+    elif path.suffix.lower() == ".pth":
+        # Python executes any line starting with `import` inside .pth files on startup.
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("import ") or ";import " in stripped or "; import " in stripped:
+                findings.append(
+                    Finding(
+                        Severity.HIGH,
+                        "PY_PTH_IMPORT",
+                        rel_path,
+                        line_no,
+                        ".pth file executes 'import' automatically whenever Python starts.",
+                        sanitize_snippet(stripped),
+                    )
+                )
+    elif name_lower == "tasks.json" and ".vscode" in parts_lower:
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            findings.append(
+                Finding(
+                    Severity.LOW,
+                    "PKG_JSON_INVALID",
+                    rel_path,
+                    1,
+                    "Invalid .vscode/tasks.json: could not inspect auto-run tasks.",
+                    ".vscode/tasks.json",
+                )
+            )
+            return
+        tasks = data.get("tasks") if isinstance(data, dict) else None
+        if isinstance(tasks, list):
+            for task in tasks:
+                if not isinstance(task, dict):
+                    continue
+                run_opts = task.get("runOptions")
+                if isinstance(run_opts, dict) and run_opts.get("runOn") == "folderOpen":
+                    label = task.get("label", "unnamed")
+                    findings.append(
+                        Finding(
+                            Severity.HIGH,
+                            "IDE_TASK_AUTORUN",
+                            rel_path,
+                            1,
+                            "VS Code task runs automatically when folder is opened and trusted.",
+                            sanitize_snippet(f"task={label} runOn=folderOpen"),
+                        )
+                    )
     elif name_lower == "package.json":
         try:
             data = json.loads(text)
@@ -609,7 +926,7 @@ def _scan_file(path: Path, root: Path, findings: list[Finding]) -> str:
     if ext in MEDIA_EXTENSIONS:
         return "media"
 
-    # Active git hooks run automatically on git operations.
+    # Active git hooks run automatically on git commit/checkout.
     parts_lower = [p.lower() for p in path.parts]
     if (
         len(parts_lower) >= 3
@@ -713,9 +1030,18 @@ def _scan_file(path: Path, root: Path, findings: list[Finding]) -> str:
         text = raw.decode("utf-8", errors="replace")
 
     file_name_lower = path.name.lower()
+    lines = text.splitlines()
     _check_special_file(path, rel_path, text, findings)
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        _scan_text_line(rel_path, line_no, line, ext, file_name_lower, findings)
+
+    use_python_fallback = False
+    if ext in PY_EXTS:
+        ast_ok = _scan_python_ast(rel_path, text, lines, file_name_lower == "conftest.py", findings)
+        use_python_fallback = not ast_ok
+
+    for line_no, line in enumerate(lines, start=1):
+        _scan_text_line(
+            rel_path, line_no, line, ext, file_name_lower, use_python_fallback, findings
+        )
     return "scanned"
 
 
