@@ -301,10 +301,29 @@ def test_invalid_json_large_file_non_utf8_and_read_error(
 def test_long_snake_case_identifier_not_flagged_as_entropy(tmp_path: Path) -> None:
     sample = tmp_path / "names.py"
     sample.write_text(
-        "very_long_descriptive_configuration_variable_name_for_tests = 1\n",
+        "very_long_descriptive_configuration_variable_name_for_tests = 1\n"
+        'slug = "/moskva/telefony/iphone_17_256_gb_sim_esim_7789350181"\n',
         encoding="utf-8",
     )
     assert "OBF_ENTROPY" not in _rule_ids(sample)
+
+
+def test_false_positive_regressions(tmp_path: Path) -> None:
+    py_file = tmp_path / "fp.py"
+    py_file.write_text(
+        'text = "2\\tЦена не указана"\n'
+        'pat = r"[кk]"\n'
+        'chrome = r"Google\\Chrome\\User Data\\Default\\Local State"\n',
+        encoding="utf-8",
+    )
+    report = scan_path(py_file)
+    rules = [f.rule_id for f in report.findings]
+    assert "UNI_HOMOGLYPH" not in rules
+    assert rules.count("DATA_SENSITIVE_PATH") == 1
+
+    readme = tmp_path / "README.md"
+    readme.write_text("word " * 80 + "\n", encoding="utf-8")
+    assert "OBF_LONG_LINE" not in _rule_ids(readme)
 
 
 def test_cli_json_limit_pause_and_errors(

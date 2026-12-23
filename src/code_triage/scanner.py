@@ -130,7 +130,7 @@ PROSE_DATA_EXTS: Final[frozenset[str]] = frozenset(
 )
 
 LONG_LINE_SKIP_EXTS: Final[frozenset[str]] = frozenset(
-    {".json", ".svg", ".css", ".map", ".lock", ".xml", ".html"}
+    {".json", ".svg", ".css", ".map", ".lock", ".xml", ".html", ".md"}
 )
 
 PY_EXTS: Final[frozenset[str]] = frozenset({".py", ".pyw", ".pyi"})
@@ -166,6 +166,9 @@ ZERO_WIDTH_CHARS: Final[frozenset[str]] = frozenset(
 IPV4_RE: Final = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
 TOKEN_RE: Final = re.compile(r"[A-Za-z0-9+/=_-]{40,}")
 WORD_SCRIPT_RE: Final = re.compile(r"[A-Za-z\u0370-\u052f]{2,}")
+ESCAPE_PREFIX_RE: Final = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[ntr\"'\\])")
+CHAR_CLASS_RE: Final = re.compile(r"\[[^\[\]\s]{1,12}\]")
+SLUG_TOKEN_RE: Final = re.compile(r"^/?[a-z0-9]+(?:[/_-][a-z0-9]+){3,}$")
 ESCAPE_SEQ_RE: Final = re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3})")
 BYTES_LIST_RE: Final = re.compile(r"\bbytes\s*\(\s*\[\s*(?:\d{1,3}\s*,\s*){11,}\d{1,3}")
 LOCAL_STATE_CTX_RE: Final = re.compile(
@@ -443,7 +446,9 @@ def _is_public_ipv4(value: str) -> bool:
 
 
 def _is_probable_identifier(token: str) -> bool:
-    """Ignore plain lowercase/snake_case names or slugs that are not encoded blobs."""
+    """Ignore plain names, slugs, or multi-segment snake_case tokens that are not encoded blobs."""
+    if SLUG_TOKEN_RE.match(token):
+        return True
     has_digit = any(ch.isdigit() for ch in token)
     has_alpha = any(ch.isalpha() for ch in token)
     return not (has_digit and has_alpha)
@@ -628,7 +633,8 @@ def _scan_text_line(
         )
 
     if ext not in PROSE_DATA_EXTS:
-        for word_match in WORD_SCRIPT_RE.finditer(line):
+        cleaned_line = CHAR_CLASS_RE.sub(" ", ESCAPE_PREFIX_RE.sub(" ", line))
+        for word_match in WORD_SCRIPT_RE.finditer(cleaned_line):
             if _has_mixed_script(word_match.group(0)):
                 findings.append(
                     Finding(
@@ -700,8 +706,11 @@ def _scan_text_line(
                 )
                 break
 
+    sensitive_path_flagged = False
     for sig in COMMON_SIGNATURES:
         if sig.pattern.search(line):
+            if sig.rule_id == "DATA_SENSITIVE_PATH":
+                sensitive_path_flagged = True
             findings.append(
                 Finding(
                     sig.severity,
@@ -714,7 +723,7 @@ def _scan_text_line(
             )
 
     # Gate "Local State" by browser/path context so UI "local state" text does not fire.
-    if LOCAL_STATE_CTX_RE.search(line):
+    if not sensitive_path_flagged and LOCAL_STATE_CTX_RE.search(line):
         findings.append(
             Finding(
                 Severity.HIGH,
