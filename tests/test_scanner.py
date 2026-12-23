@@ -186,6 +186,9 @@ def test_detects_2026_autorun_and_supply_chain_hooks(tmp_path: Path) -> None:
     (tmp_path / "setup.py").write_text("print('hi')\n", encoding="utf-8")
     (tmp_path / "sitecustomize.py").write_text("pass\n", encoding="utf-8")
     (tmp_path / "evil.pth").write_text("import os; os.system('id')\n", encoding="utf-8")
+    (tmp_path / "tab.pth").write_text("import\tos; os.system('id')\n", encoding="utf-8")
+    (tmp_path / ".hidden.pth").write_text("import os; os.system('id')\n", encoding="utf-8")
+    (tmp_path / "path_only.pth").write_text("pkg/sub; import os\n", encoding="utf-8")
     (tmp_path / "conftest.py").write_text(
         "def pytest_sessionstart(session):\n    pass\n", encoding="utf-8"
     )
@@ -251,6 +254,8 @@ def test_detects_2026_autorun_and_supply_chain_hooks(tmp_path: Path) -> None:
         skip not in f.path for f in report.findings for skip in ("node_modules", ".next", ".venv")
     )
     assert all("pre-commit.sample" not in f.path for f in report.findings)
+    pth_files = {f.path for f in report.findings if f.rule_id == "PY_PTH_IMPORT"}
+    assert pth_files == {"evil.pth", "tab.pth"}
 
 
 def test_invalid_json_large_file_non_utf8_and_read_error(

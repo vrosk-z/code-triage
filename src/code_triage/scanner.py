@@ -829,23 +829,30 @@ def _check_special_file(path: Path, rel_path: str, text: str, findings: list[Fin
                 "PY_STARTUP_HOOK",
                 rel_path,
                 1,
-                f"{path.name} runs automatically on Python startup before any user code.",
+                (
+                    f"{path.name} runs on Python startup if importable from sys.path"
+                    " (skipped with -S)."
+                ),
                 path.name,
             )
         )
-    elif path.suffix.lower() == ".pth":
-        # Python executes any line starting with `import` inside .pth files on startup.
+    elif path.suffix.lower() == ".pth" and not path.name.startswith("."):
+        # site.addpackage() skips hidden .pth files and passes lines starting with
+        # `import ` or `import\t` (after UTF-8 BOM handling) straight to exec().
         for line_no, line in enumerate(text.splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("import ") or ";import " in stripped or "; import " in stripped:
+            clean = line.lstrip("\ufeff") if line_no == 1 else line
+            if clean.startswith(("import ", "import\t")):
                 findings.append(
                     Finding(
                         Severity.HIGH,
                         "PY_PTH_IMPORT",
                         rel_path,
                         line_no,
-                        ".pth file executes 'import' automatically whenever Python starts.",
-                        sanitize_snippet(stripped),
+                        (
+                            ".pth line starting with 'import' runs via exec()"
+                            " if loaded from site-packages."
+                        ),
+                        sanitize_snippet(clean.strip()),
                     )
                 )
     elif name_lower == "tasks.json" and ".vscode" in parts_lower:
@@ -877,7 +884,10 @@ def _check_special_file(path: Path, rel_path: str, text: str, findings: list[Fin
                             "IDE_TASK_AUTORUN",
                             rel_path,
                             1,
-                            "VS Code task runs automatically when folder is opened and trusted.",
+                            (
+                                "VS Code task runs on folder open when trusted"
+                                " and automatic tasks are allowed."
+                            ),
                             sanitize_snippet(f"task={label} runOn=folderOpen"),
                         )
                     )
@@ -953,7 +963,10 @@ def _scan_file(path: Path, root: Path, findings: list[Finding]) -> str:
                 "HOOK_GIT",
                 rel_path,
                 1,
-                "Active .git/hooks script executes automatically during git commands.",
+                (
+                    "Active .git/hooks script runs on git commands"
+                    " (not copied by git clone; watch archives)."
+                ),
                 path.name,
             )
         )
