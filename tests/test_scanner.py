@@ -172,6 +172,10 @@ def test_detects_bidi_zero_width_homoglyph_and_long_line(tmp_path: Path) -> None
     assert "\\u202e" in escaped
     assert escaped.endswith("...")
 
+    collapsed = sanitize_snippet("x = 0;" + (" " * 305) + "exec('hi')")
+    assert "[..305 spaces..]" in collapsed
+    assert "exec('hi')" in collapsed
+
 
 def test_detects_2026_autorun_and_supply_chain_hooks(tmp_path: Path) -> None:
     (tmp_path / "index.js").write_text("eval(atob('YWJj'));\n", encoding="utf-8")

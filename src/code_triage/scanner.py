@@ -412,7 +412,7 @@ def shannon_entropy(text: str) -> float:
 
 
 def sanitize_snippet(text: str, limit: int = SNIPPET_LIMIT) -> str:
-    """Escape control, zero-width, and bidi chars so output cannot spoof terminals."""
+    """Escape control/bidi chars and collapse space-padding so hidden payloads stay visible."""
     out: list[str] = []
     for ch in text.strip():
         code = ord(ch)
@@ -422,7 +422,11 @@ def sanitize_snippet(text: str, limit: int = SNIPPET_LIMIT) -> str:
             out.append(" ")
         else:
             out.append(ch)
-    rendered = "".join(out)
+    rendered = re.sub(
+        r" {4,}",
+        lambda m: f" [..{len(m.group(0))} spaces..] ",
+        "".join(out),
+    )
     if len(rendered) > limit:
         return rendered[: limit - 3] + "..."
     return rendered
